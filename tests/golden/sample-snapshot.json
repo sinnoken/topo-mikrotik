@@ -1,10 +1,10 @@
 {
  "meta": {
   "schema": "ssot-snapshot/3",
-  "version": "3.13.0",
+  "version": "3.14.0",
   "createdAt": "2026-01-01T00:00:00Z",
   "inputHash": "cbb71332acc24b49",
-  "baselineKey": "6676e74b5fe94d8a",
+  "baselineKey": "5f06bd12cd7fe181",
   "sources": [
    {
     "name": "sample-bundle.txt",

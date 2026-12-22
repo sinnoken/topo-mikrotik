@@ -58,12 +58,12 @@
 
   /**
    * 單跳轉送決定（lookup、lookupTable、routeDecision、nextOwner）只透過這個最小介面（路由視圖 R）讀資料，不直接讀 Q 的其他成員：
-   *   vrfs()、vrfsOf(dev)、subnetsOf(dev, vrf)、routesOf(dev, vrf?)、routesInTable(dev, table)、hopOwner(dev, ip, vrf)、policyOf(dev)、routesIncomplete(dev)、
-   *   addrSets()（位址集合的登錄表 S.infer.addrSets：/routing rule 的位址比對）
+   *   vrfs()、vrfsOf(dev)、subnetsOf(dev, vrf)、routesOf(dev, vrf?)、allRoutesOf(dev)（含非作用中的：判斷直連路由是否作用中）、routesInTable(dev, table)、
+   *   hopOwner(dev, ip, vrf)、policyOf(dev)、routesIncomplete(dev)、addrSets()（位址集合的登錄表 S.infer.addrSets：/routing rule 的位址比對）
    * 每個成員的語意與回傳形狀同 Q 的同名函式（docs/查詢介面.md）；回傳的陣列要是同一份（數字形式依陣列快取）。
    * 查詢層用 routingOf(Q)；之後模型（⑥ 檢查）可以用 M 提供另一份實作，與查詢層共用同一套單跳決定。
    */
-  const ROUTING_VIEW = Object.freeze(['vrfs', 'vrfsOf', 'subnetsOf', 'routesOf', 'routesInTable', 'hopOwner', 'policyOf', 'routesIncomplete', 'addrSets']);
+  const ROUTING_VIEW = Object.freeze(['vrfs', 'vrfsOf', 'subnetsOf', 'routesOf', 'allRoutesOf', 'routesInTable', 'hopOwner', 'policyOf', 'routesIncomplete', 'addrSets']);
   const viewMemo = new WeakMap();
   /** Q 的路由視圖（每個 Q 一份；成員直接轉給 Q 的同名函式）。 */
   const routingOf = (Q) => {
@@ -81,6 +81,25 @@
   const longestSubnets = (list, ip, vrf) => IP.longestPrefix(list, 'net', typeof ip === 'number' ? ip : IP.toInt(ip), vrf !== undefined ? (x) => x.vrf === vrf : undefined);
   /** 最長前綴的路由（同遮罩多條全取，順序不變）；n 是 IP.toInt 的結果。 */
   const longestRoutes = (routes, n) => IP.longestPrefix(routes, 'prefix', n);
+  /**
+   * 直連網段 s（subnetsOf 的元素）的直連路由是否非作用中（例如介面斷線，手冊 /ip/route 的 A 旗標）：
+   * 路由表有這個網段的直連路由（proto Direct、同 VRF），而且全都非作用中才算（事實）；路由表沒有這一列時照常算直連（可能只是沒收集）。
+   * 每個路由視圖、每台設備建一次索引。
+   */
+  const downMemo = new WeakMap();
+  function connectedDown(R, dev, s) {
+    let byDev = downMemo.get(R); if (!byDev) { byDev = new Map(); downMemo.set(R, byDev); }
+    let down = byDev.get(dev);
+    if (!down) {
+      const on = new Map();
+      R.allRoutesOf(dev).forEach((r) => {
+        if (r.proto !== 'Direct' || r.vrf == null) return;
+        const k = K.inVrf(`${r.prefix}/${r.len}`, r.vrf); on.set(k, on.get(k) || r.active !== false);
+      });
+      down = new Set(Array.from(on).filter(([, active]) => !active).map(([k]) => k)); byDev.set(dev, down);
+    }
+    return down.has(s.prefix);
+  }
   /**
    * 最長前綴查找的結果確不確定（單一來源：路徑追蹤的 lookup／lookupTable 與檢查的下一跳解析 S.check.resolveNextHop 都用它）：
    * incomplete 是這台設備的路由表收集不完整（R.routesIncomplete）；cands 是最長前綴的路由（同遮罩）。
@@ -106,11 +125,13 @@
     const v = K.vrf(vrf); const seen = (via || []).concat(v);
     const done = (x) => Object.assign(x, { vrf: v, via: seen, table: v });
     const n = IP.toInt(dst);
-    const conn = longestSubnets(R.subnetsOf(dev, v), n)[0];
-    if (conn) return done({ kind: 'connected', conn });
-    if (!R.routesOf(dev).length) return done({ kind: 'no-route-data', routes: [] });
+    const conn0 = longestSubnets(R.subnetsOf(dev, v), n)[0];
+    const conn = conn0 && !connectedDown(R, dev, conn0) ? conn0 : null;
+    if (!R.routesOf(dev).length) return done(conn ? { kind: 'connected', conn } : { kind: 'no-route-data', routes: [] });
     const routes = routesIn(R, dev, v);
     const cands = longestRoutes(routes, n);
+    // 直連網段與路由一起比最長前綴：路由的遮罩較長時以路由為準（例如直連 /24 裡另有靜態 /25）；同遮罩時直連優先（distance 0）
+    if (conn && !(cands.length && cands[0].len > conn.len)) return done({ kind: 'connected', conn });
     const route = cands.length ? `${cands[0].prefix}/${cands[0].len}` : null;
     if (!routeCertain(R.routesIncomplete(dev), cands)) return done({ kind: 'route-data-incomplete', routes, partial: route });
     if (!cands.length) return done({ kind: 'no-match', routes });

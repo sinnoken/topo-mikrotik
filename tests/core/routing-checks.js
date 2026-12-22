@@ -245,6 +245,27 @@ test('模型版的路由視圖（S.infer.routingView）與查詢層的 Q 在範�
   M.wanEntries.forEach((list, d) => assert.deepStrictEqual(list, Q.wanEntries(d), d));
 });
 
+test('單跳轉送決定：直連網段與路由一起比最長前綴（較長的靜態路由優先），非作用中的直連路由不算直連；兩份路由視圖相同', () => {
+  const r2 = dev('R2', '10.9.9.2', [addr('10.9.9.2/30', 'ether1')], [C('10.9.9.0/30', 'ether1')]);
+  const r1 = (routes) => dev('R1', '10.0.0.1', [addr('10.0.0.1/24', 'ether1'), addr('10.9.9.1/30', 'ether2')], routes);
+  const both = (text) => { const { snap, M } = capture(text); return [S.infer.routingView(M), S.trace.routingOf(S.query(snap)), snap]; };
+  const text = (...devs) => devs.map((d) => d.join('\n')).join('\n');
+  const shape = (x) => [x.kind, x.route || null, x.conn ? x.conn.prefix : null];
+  // 直連 /24 裡有一條較長的靜態 /25：/25 以外仍是直連，/25 內走靜態路由；遮罩相同時直連優先（distance 0）
+  const more = both(text(r1([C('10.0.0.0/24', 'ether1'), C('10.9.9.0/30', 'ether2'), R('10.0.0.128/25', '10.9.9.2', 'ether2'), R('10.0.0.0/24', '10.9.9.2', 'ether2')]), r2));
+  more.slice(0, 2).forEach((V) => {
+    assert.deepStrictEqual(shape(S.trace.lookup(V, 'R1', '10.0.0.200')), ['route', '10.0.0.128/25', null]);
+    assert.deepStrictEqual(shape(S.trace.lookup(V, 'R1', '10.0.0.10')), ['connected', null, '10.0.0.0/24']);
+  });
+  assert.deepStrictEqual(S.trace(S.query(more[2]), '10.0.0.10', '10.0.0.200').hops.map((h) => [h.dev, h.route]), [['R1', '10.0.0.128/25']]);
+  // 直連路由非作用中（介面斷線：Dc 沒有 A）：不算直連，改查路由表（這裡是預設路由）
+  const down = both(text(r1([' D c dst-address=10.0.0.0/24 routing-table=main gateway=ether1 immediate-gw=ether1 distance=0',C('10.9.9.0/30', 'ether2'), R('0.0.0.0/0', '10.9.9.2', 'ether2')]), r2));
+  down.slice(0, 2).forEach((V) => assert.deepStrictEqual(shape(S.trace.lookup(V, 'R1', '10.0.0.200')), ['route', '0.0.0.0/0', null]));
+  // 路由表沒有這個直連網段的列（沒收到，不是非作用中）：照常是直連
+  const absent = both(text(r1([C('10.9.9.0/30', 'ether2'), R('0.0.0.0/0', '10.9.9.2', 'ether2')]), r2));
+  absent.slice(0, 2).forEach((V) => assert.deepStrictEqual(shape(S.trace.lookup(V, 'R1', '10.0.0.200')), ['connected', null, '10.0.0.0/24']));
+});
+
 // ---------------------------------------------------------------- 檢查與 L4 的結論一致（決策 7 的一致性測試）
 const portOf = (f) => +/tcp\/(\d+)/.exec(f.message)[1];
 /** F07 報的服務在暴露清單的 self 段一定是允許；F04 的規則在 dnat 段一定有允許的列，dnat 段允許的規則都有 F04；F03（input）用 Q.reach 不會被防火牆拒絕。 */
